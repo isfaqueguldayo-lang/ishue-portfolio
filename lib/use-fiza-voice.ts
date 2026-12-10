@@ -176,10 +176,14 @@ export function useSpeechInput({
   onInterim,
   onFinal,
   onError,
+  continuous = false,
+  silenceDelayMs = 1500,
 }: {
   onInterim: (text: string) => void
   onFinal: (text: string) => void
   onError: (message: string) => void
+  continuous?: boolean
+  silenceDelayMs?: number
 }) {
   const supported = useSyncExternalStore(
     noopSubscribe,
@@ -189,13 +193,21 @@ export function useSpeechInput({
   const [isListening, setIsListening] = useState(false)
   const recognitionRef = useRef<Recognition | null>(null)
   const handlersRef = useRef({ onInterim, onFinal, onError })
+  const optionsRef = useRef({ continuous, silenceDelayMs })
+  const shouldListenRef = useRef(false)
+  const pausedRef = useRef(false)
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     handlersRef.current = { onInterim, onFinal, onError }
   })
+  optionsRef.current = { continuous, silenceDelayMs }
 
   useEffect(
     () => () => {
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current)
+      if (restartTimerRef.current) clearTimeout(restartTimerRef.current)
       const recognition = recognitionRef.current
       if (!recognition) return
       recognition.onend = null
@@ -205,21 +217,58 @@ export function useSpeechInput({
     [],
   )
 
-  const stop = useCallback(() => {
-    recognitionRef.current?.stop()
+  const stop = useCallback((options: { discard?: boolean } = {}) => {
+    shouldListenRef.current = false
+    pausedRef.current = false
+    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current)
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current)
+    const recognition = recognitionRef.current
+    if (!recognition) return
+
+    if (options.discard) {
+      recognition.onend = null
+      recognition.onresult = null
+      recognition.onerror = null
+      recognitionRef.current = null
+      setIsListening(false)
+      recognition.abort()
+      return
+    }
+
+    recognition.stop()
   }, [])
 
-  const start = useCallback(() => {
+  const start = useCallback((forceContinuous?: boolean) => {
     const Constructor = getRecognitionConstructor()
     if (!Constructor || recognitionRef.current) return
 
+    shouldListenRef.current = true
+    pausedRef.current = false
+    const shouldListenContinuously = forceContinuous ?? optionsRef.current.continuous
+    const silenceDelay = optionsRef.current.silenceDelayMs
     const recognition = new Constructor()
     recognition.lang = navigator.language || 'en-US'
     recognition.interimResults = true
-    recognition.continuous = false
+    recognition.continuous = shouldListenContinuously
     recognition.maxAlternatives = 1
 
     let transcript = ''
+    let interimTranscript = ''
+    const clearSilenceTimer = () => {
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current)
+        silenceTimerRef.current = null
+      }
+    }
+    const finishUtterance = () => {
+      clearSilenceTimer()
+      const finalText = `${transcript} ${interimTranscript}`.trim()
+      transcript = ''
+      interimTranscript = ''
+      handlersRef.current.onInterim('')
+      if (finalText) handlersRef.current.onFinal(finalText)
+    }
+
     recognition.onresult = (event) => {
       let interim = ''
       for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -227,10 +276,16 @@ export function useSpeechInput({
         if (result.isFinal) transcript += result[0].transcript
         else interim += result[0].transcript
       }
-      handlersRef.current.onInterim(`${transcript}${interim}`.trim())
+      interimTranscript = interim
+      handlersRef.current.onInterim(`${transcript} ${interim}`.trim())
+      if (shouldListenContinuously && (transcript.trim() || interim.trim())) {
+        clearSilenceTimer()
+        silenceTimerRef.current = setTimeout(finishUtterance, silenceDelay)
+      }
     }
     recognition.onerror = (event) => {
       if (event.error === 'no-speech' || event.error === 'aborted') return
+      shouldListenRef.current = false
       handlersRef.current.onError(
         event.error === 'not-allowed' || event.error === 'service-not-allowed'
           ? 'Microphone access was blocked. Please allow it in your browser settings.'
@@ -240,8 +295,13 @@ export function useSpeechInput({
     recognition.onend = () => {
       recognitionRef.current = null
       setIsListening(false)
-      const finalText = transcript.trim()
-      if (finalText) handlersRef.current.onFinal(finalText)
+      finishUtterance()
+      if (shouldListenContinuously && shouldListenRef.current && !pausedRef.current) {
+        restartTimerRef.current = setTimeout(() => {
+          restartTimerRef.current = null
+          if (shouldListenRef.current && !pausedRef.current) start(shouldListenContinuously)
+        }, 250)
+      }
     }
 
     recognitionRef.current = recognition
@@ -250,9 +310,31 @@ export function useSpeechInput({
       setIsListening(true)
     } catch {
       recognitionRef.current = null
+      shouldListenRef.current = false
       setIsListening(false)
+      handlersRef.current.onError('Could not start microphone capture. Please try again.')
     }
   }, [])
 
-  return { supported, isListening, start, stop }
+  const pause = useCallback(() => {
+    pausedRef.current = true
+    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current)
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current)
+    const recognition = recognitionRef.current
+    if (!recognition) return
+    recognition.onend = null
+    recognition.onresult = null
+    recognition.onerror = null
+    recognitionRef.current = null
+    setIsListening(false)
+    recognition.abort()
+  }, [])
+
+  const resume = useCallback(() => {
+    if (!shouldListenRef.current || !pausedRef.current) return
+    pausedRef.current = false
+    start(true)
+  }, [start])
+
+  return { supported, isListening, start, stop, pause, resume }
 }

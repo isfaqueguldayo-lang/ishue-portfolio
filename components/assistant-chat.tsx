@@ -1,9 +1,10 @@
 'use client'
 
 import Image from 'next/image'
+import { createPortal } from 'react-dom'
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
-import { ArrowUp, Mic, RotateCcw, Square, Volume2, VolumeX, X } from 'lucide-react'
+import { ArrowUp, LockKeyhole, Mic, RotateCcw, Square, Volume2, VolumeX, X } from 'lucide-react'
 import { useFizaSpeech, useSpeechInput } from '@/lib/use-fiza-voice'
 
 type ChatMessage = { role: 'user' | 'assistant'; content: string }
@@ -34,6 +35,10 @@ export function AssistantChat({ onClose }: { onClose: () => void }) {
   const [voiceEnabled, setVoiceEnabled] = useState(true)
   const voiceEnabledRef = useRef(voiceEnabled)
   const [voiceError, setVoiceError] = useState<string | null>(null)
+  const [adminPromptOpen, setAdminPromptOpen] = useState(false)
+  const [adminPin, setAdminPin] = useState('')
+  const [adminPinError, setAdminPinError] = useState('')
+  const [isAuthenticating, setIsAuthenticating] = useState(false)
   const speech = useFizaSpeech()
   const stopSpeaking = speech.stop
   const sendMessageRef = useRef<(text: string, options?: { viaVoice?: boolean }) => void>(() => {})
@@ -57,6 +62,15 @@ export function AssistantChat({ onClose }: { onClose: () => void }) {
   }, [])
 
   useEffect(() => {
+    if (!adminPromptOpen) return
+    const handleEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setAdminPromptOpen(false)
+    }
+    window.addEventListener('keydown', handleEscape)
+    return () => window.removeEventListener('keydown', handleEscape)
+  }, [adminPromptOpen])
+
+  useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
   }, [messages])
 
@@ -77,6 +91,22 @@ export function AssistantChat({ onClose }: { onClose: () => void }) {
 
     speech.stop()
     setVoiceError(null)
+    if (/\bi am ishfaq fiza\b/i.test(content)) {
+      setMessages((prev) => [
+        ...prev,
+        { role: 'user', content },
+        {
+          role: 'assistant',
+          content: 'Oh, Ishfaq! Secure admin access detected. Please enter the secret Admin Access PIN.',
+        },
+      ])
+      setInput('')
+      setAdminPin('')
+      setAdminPinError('')
+      setAdminPromptOpen(true)
+      return
+    }
+
     let reply = ''
     const replyId = String(messages.length + 1)
     const history = [...messages.slice(1), { role: 'user' as const, content }]
@@ -181,6 +211,26 @@ export function AssistantChat({ onClose }: { onClose: () => void }) {
     sendMessage(input)
   }
 
+  async function handleAdminPinSubmit(event: FormEvent) {
+    event.preventDefault()
+    setAdminPinError('')
+    setIsAuthenticating(true)
+    try {
+      const response = await fetch('/api/admin/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: adminPin }),
+      })
+      const result = (await response.json()) as { error?: string }
+      if (!response.ok) throw new Error(result.error || 'Authentication failed.')
+      window.location.assign('/admin')
+    } catch (error) {
+      setAdminPinError(error instanceof Error ? error.message : 'Authentication failed. Please try again.')
+    } finally {
+      setIsAuthenticating(false)
+    }
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
     if (event.key === 'Enter' && !event.shiftKey) {
@@ -194,6 +244,7 @@ export function AssistantChat({ onClose }: { onClose: () => void }) {
     'rounded-full p-1.5 text-ink-foreground/70 transition-colors hover:bg-ink-foreground/10 hover:text-ink-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40'
 
   return (
+    <>
     <motion.div
       role="dialog"
       aria-label="Chat with FIZA, Ishfaq's AI guide"
@@ -403,6 +454,60 @@ export function AssistantChat({ onClose }: { onClose: () => void }) {
         </button>
       </form>
     </motion.div>
+    {adminPromptOpen && createPortal(
+      <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 p-4 backdrop-blur-md">
+        <section
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="fiza-admin-pin-title"
+          className="w-full max-w-sm rounded-3xl border border-cyan-300/40 bg-[#071014] p-6 text-cyan-50 shadow-[0_0_70px_rgba(34,211,238,0.2)]"
+        >
+          <div className="mb-5 flex items-start justify-between">
+            <span className="flex size-11 items-center justify-center rounded-xl border border-cyan-300/30 bg-cyan-300/10 text-cyan-300">
+              <LockKeyhole size={21} aria-hidden="true" />
+            </span>
+            <button
+              type="button"
+              onClick={() => setAdminPromptOpen(false)}
+              className="rounded-full p-2 text-cyan-50/60 transition-colors hover:bg-white/10 hover:text-white"
+              aria-label="Close admin access prompt"
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+          </div>
+          <p className="text-[10px] font-semibold tracking-[0.24em] text-cyan-300">FIZA // RESTRICTED ACCESS</p>
+          <h2 id="fiza-admin-pin-title" className="mt-2 text-2xl font-semibold text-white">Welcome back, Ishfaq.</h2>
+          <p className="mt-2 text-sm leading-relaxed text-cyan-50/65">
+            Enter your secret Admin Access PIN to open the private command center.
+          </p>
+          <form onSubmit={handleAdminPinSubmit} className="mt-6">
+            <label htmlFor="fiza-admin-pin" className="mb-2 block text-[10px] font-semibold tracking-[0.18em] text-cyan-100/70">
+              ADMIN ACCESS PIN
+            </label>
+            <input
+              id="fiza-admin-pin"
+              type="password"
+              inputMode="numeric"
+              autoComplete="current-password"
+              value={adminPin}
+              onChange={(event) => setAdminPin(event.target.value)}
+              maxLength={256}
+              autoFocus
+              className="h-12 w-full rounded-xl border border-cyan-200/20 bg-black/50 px-4 font-mono tracking-[0.3em] text-white outline-none transition focus:border-cyan-300 focus:ring-2 focus:ring-cyan-300/20"
+            />
+            {adminPinError && <p className="mt-2 text-xs text-rose-300" role="alert">{adminPinError}</p>}
+            <button
+              type="submit"
+              disabled={!adminPin || isAuthenticating}
+              className="mt-4 flex h-11 w-full items-center justify-center rounded-xl bg-cyan-300 text-sm font-bold tracking-wider text-[#071014] transition hover:bg-cyan-200 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isAuthenticating ? 'VERIFYING...' : 'UNLOCK COMMAND CENTER'}
+            </button>
+          </form>
+        </section>
+      </div>
+    , document.body)}
+    </>
   )
 }
 

@@ -66,10 +66,7 @@ STRICT RULES
 - Never invent projects, jobs, dates, or any other information. If something is not covered above, say you don't know and suggest contacting Ishfaq via WhatsApp or email.
 - Stay on topic: Ishfaq, his work, skills, education, projects and how to contact him.`
 
-// gemini-2.5-flash is preferred, but Google blocks it for newer API keys and
-// newer models can return 503 under load, so fall through to alternatives.
 const MODELS = [
-  'gemini-2.5-flash',
   'gemini-3.5-flash-lite',
   'gemini-flash-lite-latest',
   'gemini-3.1-flash-lite',
