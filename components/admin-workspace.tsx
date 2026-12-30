@@ -7,25 +7,34 @@ import {
   useState,
   type FormEvent,
   type KeyboardEvent,
-  type PointerEvent,
+  type PointerEvent as ReactPointerEvent,
+  type CSSProperties,
 } from 'react'
 import {
   AudioLines,
+  BellRing,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
   CircleStop,
+  Grip,
   LockKeyhole,
   Mic,
+  Pause,
+  Play,
   Radio,
+  RotateCcw,
   Send,
   ShieldCheck,
+  Timer,
   Trash2,
   Volume2,
 } from 'lucide-react'
 
 type Message = { id?: string; role: 'user' | 'assistant'; content: string; created_at?: string }
-type VoiceRecording = { blob: Blob; mimeType: string }
+type VoiceRecording = { blob: Blob; mimeType: string; signature?: VoiceSignature }
+type VoiceSignature = { averagePitchHz: number; spectralCentroidHz: number }
 type Memory = { id: string; fact: string; category: string; created_at: string }
 type AdminTask = {
   id: string
@@ -33,13 +42,211 @@ type AdminTask = {
   type: 'task' | 'note'
   status: 'pending' | 'done'
   created_at: string
+  due_at: string | null
 }
 
-const VOICE_START_THRESHOLD = 0.025
-const VOICE_CONTINUE_THRESHOLD = 0.012
+type JournalEntry = {
+  id: string
+  entry_date: string
+  summary: string
+  mood: string
+  highlights: string
+  created_at: string
+}
+type FocusTimerState = {
+  remainingSeconds: number
+  totalSeconds: number
+  isRunning: boolean
+  label: string
+  endsAt: number | null
+}
+type FizaMood = 'calm' | 'caring' | 'playful' | 'focused' | 'late_night'
+
+type HudPanelId = 'status' | 'telemetry' | 'chat' | 'memory' | 'journal' | 'tasks' | 'timer'
+type HudPosition = { x: number; y: number }
+type HudPositions = Record<HudPanelId, HudPosition>
+type HudCardStyle = CSSProperties & { '--hud-x': string; '--hud-y': string }
+type ActiveHudDrag = {
+  id: HudPanelId
+  pointerId: number
+  startX: number
+  startY: number
+  origin: HudPosition
+  baseLeft: number
+  baseTop: number
+  handle: HTMLButtonElement
+}
+
+const HUD_LAYOUT_STORAGE_KEY = 'fiza-admin-hud-layout-v1'
+const VOICE_PROFILE_STORAGE_KEY = 'fiza-admin-voice-profile-v1'
+const VOICE_LOCK_STORAGE_KEY = 'fiza-admin-voice-lock-v1'
+const REMINDED_TASKS_STORAGE_KEY = 'fiza-admin-reminded-tasks-v1'
+const DEFAULT_HUD_POSITIONS: HudPositions = {
+  status: { x: 0, y: 0 },
+  telemetry: { x: 0, y: 0 },
+  chat: { x: 0, y: 0 },
+  memory: { x: 0, y: 0 },
+  journal: { x: 0, y: 0 },
+  tasks: { x: 0, y: 0 },
+  timer: { x: 0, y: 0 },
+}
+
 const VOICE_SILENCE_MS = 1200
-const BARGE_IN_START_THRESHOLD = 0.09
-const BARGE_IN_CONFIRM_MS = 220
+const MAX_RECORDING_MS = 25_000
+const NOISE_CALIBRATION_MS = 900
+const VOICE_CONFIRM_MS = 600
+const VOICE_SPIKE_GRACE_MS = 250
+const BARGE_IN_CONFIRM_MS = VOICE_CONFIRM_MS
+const VOICE_ENROLLMENT_MS = 3000
+
+function isVoiceSignature(value: unknown): value is VoiceSignature {
+  if (!value || typeof value !== 'object') return false
+  const signature = value as Partial<VoiceSignature>
+  return typeof signature.averagePitchHz === 'number' &&
+    Number.isFinite(signature.averagePitchHz) &&
+    signature.averagePitchHz >= 60 &&
+    signature.averagePitchHz <= 500 &&
+    typeof signature.spectralCentroidHz === 'number' &&
+    Number.isFinite(signature.spectralCentroidHz) &&
+    signature.spectralCentroidHz >= 80 &&
+    signature.spectralCentroidHz <= 12_000
+}
+
+function analyzeVoiceFrame(samples: Uint8Array, sampleRate: number): VoiceSignature | null {
+  const analysisLength = 256
+  if (samples.length < analysisLength) return null
+  const effectiveSampleRate = sampleRate * analysisLength / samples.length
+  const frame = new Float32Array(analysisLength)
+  let mean = 0
+  for (let index = 0; index < analysisLength; index += 1) {
+    const sample = ((samples[Math.floor(index * samples.length / analysisLength)] ?? 128) - 128) / 128
+    frame[index] = sample
+    mean += sample / analysisLength
+  }
+
+  let energy = 0
+  for (const sample of frame) energy += (sample - mean) ** 2
+  if (Math.sqrt(energy / analysisLength) < 0.008) return null
+
+  const minLag = Math.max(2, Math.floor(effectiveSampleRate / 350))
+  const maxLag = Math.min(analysisLength - 2, Math.ceil(effectiveSampleRate / 80))
+  let bestLag = 0
+  let bestCorrelation = 0
+  for (let lag = minLag; lag <= maxLag; lag += 1) {
+    let correlation = 0
+    let leftEnergy = 0
+    let rightEnergy = 0
+    for (let index = 0; index < analysisLength - lag; index += 1) {
+      const left = frame[index] - mean
+      const right = frame[index + lag] - mean
+      correlation += left * right
+      leftEnergy += left * left
+      rightEnergy += right * right
+    }
+    const normalizedCorrelation = correlation / Math.sqrt(leftEnergy * rightEnergy || 1)
+    if (normalizedCorrelation > bestCorrelation) {
+      bestCorrelation = normalizedCorrelation
+      bestLag = lag
+    }
+  }
+  if (!bestLag || bestCorrelation < 0.3) return null
+
+  let weightedMagnitude = 0
+  let magnitudeSum = 0
+  for (let bin = 1; bin < analysisLength / 2; bin += 1) {
+    let real = 0
+    let imaginary = 0
+    for (let index = 0; index < analysisLength; index += 1) {
+      const window = 0.5 - 0.5 * Math.cos((2 * Math.PI * index) / (analysisLength - 1))
+      const value = (frame[index] - mean) * window
+      const angle = (2 * Math.PI * bin * index) / analysisLength
+      real += value * Math.cos(angle)
+      imaginary -= value * Math.sin(angle)
+    }
+    const magnitude = Math.hypot(real, imaginary)
+    weightedMagnitude += (bin * effectiveSampleRate / analysisLength) * magnitude
+    magnitudeSum += magnitude
+  }
+  if (!magnitudeSum) return null
+  return {
+    averagePitchHz: effectiveSampleRate / bestLag,
+    spectralCentroidHz: weightedMagnitude / magnitudeSum,
+  }
+}
+
+async function captureVoiceSignature(stream: MediaStream): Promise<VoiceSignature> {
+  const audioContext = new window.AudioContext()
+  let source: MediaStreamAudioSourceNode | null = null
+  let analyser: AnalyserNode | null = null
+  let silenceGain: GainNode | null = null
+  try {
+    if (audioContext.state === 'suspended') await audioContext.resume()
+    source = audioContext.createMediaStreamSource(stream)
+    analyser = audioContext.createAnalyser()
+    silenceGain = audioContext.createGain()
+    analyser.fftSize = 2048
+    analyser.smoothingTimeConstant = 0
+    silenceGain.gain.value = 0
+    source.connect(analyser)
+    analyser.connect(silenceGain)
+    silenceGain.connect(audioContext.destination)
+    const sampleAnalyser = analyser
+    const samples = new Uint8Array(sampleAnalyser.fftSize)
+    const pitches: number[] = []
+    const centroids: number[] = []
+    const endAt = performance.now() + VOICE_ENROLLMENT_MS
+    let lastSampleAt = 0
+    while (performance.now() < endAt) {
+      const now = performance.now()
+      if (now - lastSampleAt >= 100) {
+        sampleAnalyser.getByteTimeDomainData(samples)
+        const signature = analyzeVoiceFrame(samples, audioContext.sampleRate)
+        if (signature) {
+          pitches.push(signature.averagePitchHz)
+          centroids.push(signature.spectralCentroidHz)
+        }
+        lastSampleAt = now
+      }
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 30))
+    }
+    if (pitches.length < 3 || centroids.length < 3) {
+      throw new Error('The sample did not contain enough clear speech. Try again in a quiet room.')
+    }
+    return {
+      averagePitchHz: pitches.reduce((sum, pitch) => sum + pitch, 0) / pitches.length,
+      spectralCentroidHz: centroids.reduce((sum, centroid) => sum + centroid, 0) / centroids.length,
+    }
+  } finally {
+    source?.disconnect()
+    analyser?.disconnect()
+    silenceGain?.disconnect()
+    if (audioContext.state !== 'closed') await audioContext.close()
+  }
+}
+
+function voiceSignaturesMatch(profile: VoiceSignature, sample: VoiceSignature) {
+  const pitchDistance = Math.abs(Math.log(sample.averagePitchHz / profile.averagePitchHz))
+  const centroidDistance = Math.abs(Math.log(sample.spectralCentroidHz / profile.spectralCentroidHz))
+  return pitchDistance <= Math.log(1.55) || centroidDistance <= Math.log(1.8)
+}
+
+function formatTimerTime(seconds: number) {
+  const minutes = Math.floor(Math.max(0, seconds) / 60)
+  const remainingSeconds = Math.max(0, seconds) % 60
+  return `${String(minutes).padStart(2, '0')}:${String(remainingSeconds).padStart(2, '0')}`
+}
+
+function formatPakistanReminderTime(value: string) {
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return ''
+  return new Intl.DateTimeFormat('en-PK', {
+    timeZone: 'Asia/Karachi',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date)
+}
 
 function blobToBase64(blob: Blob) {
   return new Promise<string>((resolve, reject) => {
@@ -62,6 +269,14 @@ function blobToBase64(blob: Blob) {
 }
 
 export function AdminWorkspace() {
+  const [hologramViewport, setHologramViewport] = useState<'desktop' | 'mobile' | null>(null)
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false)
+  const [hudPositions, setHudPositions] = useState<HudPositions>(DEFAULT_HUD_POSITIONS)
+  const [hudPositionsLoaded, setHudPositionsLoaded] = useState(false)
+  const [hudFocusMode, setHudFocusMode] = useState(false)
+  const [idleReceded, setIdleReceded] = useState(false)
+  const [activeHudPanel, setActiveHudPanel] = useState<HudPanelId | null>(null)
+  const [isTyping, setIsTyping] = useState(false)
   const [authenticated, setAuthenticated] = useState(false)
   const [checkingAuth, setCheckingAuth] = useState(true)
   const [pin, setPin] = useState('')
@@ -69,16 +284,32 @@ export function AdminWorkspace() {
   const [messages, setMessages] = useState<Message[]>([])
   const [memories, setMemories] = useState<Memory[]>([])
   const [tasks, setTasks] = useState<AdminTask[]>([])
+  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([])
+  const [reminderGreeting, setReminderGreeting] = useState('')
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>('default')
   const [input, setInput] = useState('')
   const [drawerOpen, setDrawerOpen] = useState(true)
-  const [drawerTab, setDrawerTab] = useState<'chat' | 'memory'>('chat')
+  const [drawerTab, setDrawerTab] = useState<'chat' | 'memory' | 'journal'>('chat')
   const [isLoadingHistory, setIsLoadingHistory] = useState(false)
   const [deletingMemoryId, setDeletingMemoryId] = useState('')
+  const [deletingJournalId, setDeletingJournalId] = useState('')
   const [isSending, setIsSending] = useState(false)
   const [isSpeaking, setIsSpeaking] = useState(false)
   const [voiceError, setVoiceError] = useState('')
   const [isListening, setIsListening] = useState(false)
   const [liveMicEnabled, setLiveMicEnabled] = useState(false)
+  const [wakeWordEnabled, setWakeWordEnabled] = useState(true)
+  const [voiceProfile, setVoiceProfile] = useState<VoiceSignature | null>(null)
+  const [voiceLockEnabled, setVoiceLockEnabled] = useState(false)
+  const [isRegisteringVoice, setIsRegisteringVoice] = useState(false)
+  const [mood, setMood] = useState<FizaMood>('calm')
+  const [focusTimer, setFocusTimer] = useState<FocusTimerState>({
+    remainingSeconds: 25 * 60,
+    totalSeconds: 25 * 60,
+    isRunning: false,
+    label: 'Focus',
+    endsAt: null,
+  })
   const isSendingRef = useRef(false)
   const listeningStateRef = useRef(false)
   const voiceCapturePendingRef = useRef(false)
@@ -89,6 +320,7 @@ export function AdminWorkspace() {
   const voiceActivityAnalyserRef = useRef<AnalyserNode | null>(null)
   const microphoneSilenceGainRef = useRef<GainNode | null>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const voiceEnrollmentStreamRef = useRef<MediaStream | null>(null)
   const stopVoiceRecordingRef = useRef<(submit: boolean) => void>(() => {})
   const sendAudioRef = useRef<(recording: VoiceRecording) => void>(() => {})
   const interruptAssistantRef = useRef<() => void>(() => {})
@@ -100,7 +332,8 @@ export function AdminWorkspace() {
   const audioPlaybackDisabledRef = useRef(false)
   const audioResolveRef = useRef<(() => void) | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
-  const videoRef = useRef<HTMLVideoElement>(null)
+  const desktopHologramRef = useRef<HTMLVideoElement>(null)
+  const mobileHologramRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const activeAudioRef = useRef<HTMLAudioElement | null>(null)
   const activeAudioSourceRef = useRef<MediaElementAudioSourceNode | null>(null)
@@ -111,38 +344,366 @@ export function AdminWorkspace() {
   const streamAbortRef = useRef<AbortController | null>(null)
   const chatRequestIdRef = useRef(0)
   const liveMicEnabledRef = useRef(false)
-  const liveMicInitializedRef = useRef(false)
   const voiceOutputActiveRef = useRef(false)
   const voiceAttemptRef = useRef(0)
   const speakingRef = useRef(false)
+  const voiceLockEnabledRef = useRef(false)
+  const hudPositionsRef = useRef(hudPositions)
+  const activeHudDragRef = useRef<ActiveHudDrag | null>(null)
+  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const locationRef = useRef<{ latitude: number; longitude: number } | null>(null)
+  const remindedTaskIdsRef = useRef<Set<string>>(new Set())
+
+  const getHudCardStyle = useCallback((id: HudPanelId): HudCardStyle => ({
+    '--hud-x': `${hudPositions[id].x}px`,
+    '--hud-y': `${hudPositions[id].y}px`,
+  }), [hudPositions])
+
+  useEffect(() => {
+    const mobileQuery = window.matchMedia('(max-width: 767px)')
+    const updateViewport = () => setHologramViewport(mobileQuery.matches ? 'mobile' : 'desktop')
+    updateViewport()
+    mobileQuery.addEventListener('change', updateViewport)
+    return () => mobileQuery.removeEventListener('change', updateViewport)
+  }, [])
+
+  useEffect(() => {
+    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const updateMotionPreference = () => setPrefersReducedMotion(motionQuery.matches)
+    updateMotionPreference()
+    motionQuery.addEventListener('change', updateMotionPreference)
+    return () => motionQuery.removeEventListener('change', updateMotionPreference)
+  }, [])
+
+  useEffect(() => {
+    try {
+      const savedProfile = window.localStorage.getItem(VOICE_PROFILE_STORAGE_KEY)
+      const parsedProfile: unknown = savedProfile ? JSON.parse(savedProfile) : null
+      if (isVoiceSignature(parsedProfile)) {
+        setVoiceProfile(parsedProfile)
+        setVoiceLockEnabled(window.localStorage.getItem(VOICE_LOCK_STORAGE_KEY) === 'true')
+      } else if (savedProfile) {
+        throw new Error('The saved voice profile has an invalid format.')
+      }
+    } catch (error) {
+      console.warn('FIZA could not restore the local voice profile:', error)
+      setVoiceProfile(null)
+      setVoiceLockEnabled(false)
+    }
+  }, [])
+
+  useEffect(() => () => {
+    voiceEnrollmentStreamRef.current?.getTracks().forEach((track) => track.stop())
+  }, [])
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return
+    void navigator.serviceWorker.register('/sw.js').catch((error: unknown) => {
+      console.error('FIZA could not register its service worker:', error)
+    })
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotificationPermission('unsupported')
+      return
+    }
+    setNotificationPermission(Notification.permission)
+    try {
+      const saved = window.localStorage.getItem(REMINDED_TASKS_STORAGE_KEY)
+      const ids: unknown = saved ? JSON.parse(saved) : []
+      if (Array.isArray(ids)) {
+        remindedTaskIdsRef.current = new Set(ids.filter((id): id is string => typeof id === 'string'))
+      }
+    } catch (error) {
+      console.warn('FIZA could not restore notification history:', error)
+    }
+  }, [])
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(HUD_LAYOUT_STORAGE_KEY)
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<Record<HudPanelId, Partial<HudPosition>>>
+        const restored = { ...DEFAULT_HUD_POSITIONS }
+        for (const id of Object.keys(DEFAULT_HUD_POSITIONS) as HudPanelId[]) {
+          const position = parsed[id]
+          if (typeof position?.x === 'number' && Number.isFinite(position.x) &&
+              typeof position.y === 'number' && Number.isFinite(position.y)) {
+            restored[id] = {
+              x: Math.max(-window.innerWidth, Math.min(window.innerWidth, position.x)),
+              y: Math.max(-window.innerHeight, Math.min(window.innerHeight, position.y)),
+            }
+          }
+        }
+        hudPositionsRef.current = restored
+        setHudPositions(restored)
+      }
+    } catch (error) {
+      console.warn('FIZA could not restore the saved HUD layout:', error)
+    } finally {
+      setHudPositionsLoaded(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    hudPositionsRef.current = hudPositions
+    if (!hudPositionsLoaded) return
+    try {
+      window.localStorage.setItem(HUD_LAYOUT_STORAGE_KEY, JSON.stringify(hudPositions))
+    } catch (error) {
+      console.warn('FIZA could not save the HUD layout:', error)
+    }
+  }, [hudPositions, hudPositionsLoaded])
+
+  useEffect(() => {
+    if (!authenticated || !navigator.geolocation || !navigator.permissions) return
+    let active = true
+    void navigator.permissions.query({ name: 'geolocation' }).then((permission) => {
+      if (!active || permission.state !== 'granted') return
+      navigator.geolocation.getCurrentPosition(
+        ({ coords }) => {
+          if (!active) return
+          locationRef.current = { latitude: coords.latitude, longitude: coords.longitude }
+        },
+        (error) => {
+          if (error.code !== error.PERMISSION_DENIED) {
+            console.info('FIZA could not read the current location:', error.message)
+          }
+        },
+        { maximumAge: 15 * 60_000, timeout: 5000 },
+      )
+    }).catch((error: unknown) => {
+      console.info('FIZA could not check location permission:', error)
+    })
+    return () => {
+      active = false
+    }
+  }, [authenticated])
+
+  useEffect(() => {
+    if (!authenticated) return
+    let idleTimer: ReturnType<typeof setTimeout> | null = null
+    let lastPointerMove = 0
+    const scheduleIdleRecede = () => {
+      if (idleTimer) clearTimeout(idleTimer)
+      idleTimer = null
+      if (hudFocusMode || isTyping || activeHudPanel || isSending || isSpeaking || isListening) return
+      idleTimer = setTimeout(() => setIdleReceded(true), 7000)
+    }
+    const handleActivity = (event: Event) => {
+      if (event.type === 'pointermove') {
+        const now = performance.now()
+        if (now - lastPointerMove < 250) return
+        lastPointerMove = now
+      }
+      const target = event.target
+      const isFocusButton = target instanceof Element && target.closest('[data-hud-toggle]')
+      if (hudFocusMode) {
+        if (event.type === 'pointermove' || isFocusButton) return
+        setHudFocusMode(false)
+      }
+      setIdleReceded(false)
+      scheduleIdleRecede()
+    }
+
+    window.addEventListener('pointerdown', handleActivity)
+    window.addEventListener('pointermove', handleActivity, { passive: true })
+    window.addEventListener('touchstart', handleActivity, { passive: true })
+    window.addEventListener('keydown', handleActivity)
+    scheduleIdleRecede()
+    return () => {
+      if (idleTimer) clearTimeout(idleTimer)
+      window.removeEventListener('pointerdown', handleActivity)
+      window.removeEventListener('pointermove', handleActivity)
+      window.removeEventListener('touchstart', handleActivity)
+      window.removeEventListener('keydown', handleActivity)
+    }
+  }, [authenticated, hudFocusMode, isTyping, activeHudPanel, isSending, isSpeaking, isListening])
+
+  useEffect(() => () => {
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current)
+  }, [])
+
+  const clampHudCards = useCallback(() => {
+    const next = { ...hudPositionsRef.current }
+    let changed = false
+    for (const id of Object.keys(DEFAULT_HUD_POSITIONS) as HudPanelId[]) {
+      const panel = document.querySelector<HTMLElement>(`[data-hud-card="${id}"]`)
+      if (!panel) continue
+      const rect = panel.getBoundingClientRect()
+      const position = next[id]
+      const baseLeft = rect.left - position.x
+      const baseTop = rect.top - position.y
+      const minX = -baseLeft
+      const maxX = window.innerWidth - rect.width - baseLeft
+      const minY = -baseTop
+      const maxY = window.innerHeight - rect.height - baseTop
+      const x = maxX < minX ? (minX + maxX) / 2 : Math.max(minX, Math.min(maxX, position.x))
+      const y = maxY < minY ? (minY + maxY) / 2 : Math.max(minY, Math.min(maxY, position.y))
+      if (x !== position.x || y !== position.y) {
+        next[id] = { x, y }
+        changed = true
+      }
+    }
+    if (changed) {
+      hudPositionsRef.current = next
+      setHudPositions(next)
+    }
+  }, [])
+
+  useEffect(() => {
+    window.addEventListener('resize', clampHudCards)
+    return () => window.removeEventListener('resize', clampHudCards)
+  }, [clampHudCards])
+
+  useEffect(() => {
+    if (!authenticated || !hudPositionsLoaded) return
+    const frame = window.requestAnimationFrame(clampHudCards)
+    return () => window.cancelAnimationFrame(frame)
+  }, [authenticated, clampHudCards, drawerOpen, drawerTab, hudPositionsLoaded])
+
+  function startHudDrag(id: HudPanelId, event: ReactPointerEvent<HTMLButtonElement>) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return
+    const panel = event.currentTarget.closest('[data-hud-card]')
+    if (!(panel instanceof HTMLElement)) return
+    event.preventDefault()
+    event.stopPropagation()
+    const rect = panel.getBoundingClientRect()
+    const origin = hudPositionsRef.current[id]
+    activeHudDragRef.current = {
+      id,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      origin,
+      baseLeft: rect.left - origin.x,
+      baseTop: rect.top - origin.y,
+      handle: event.currentTarget,
+    }
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch (error) {
+      console.warn('FIZA could not capture the HUD drag pointer:', error)
+    }
+    setActiveHudPanel(id)
+    setIdleReceded(false)
+  }
+
+  function moveHudDrag(event: ReactPointerEvent<HTMLElement>) {
+    const drag = activeHudDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    const panel = drag.handle.closest('[data-hud-card]')
+    if (!(panel instanceof HTMLElement)) return
+    const rect = panel.getBoundingClientRect()
+    const minX = -drag.baseLeft
+    const maxX = window.innerWidth - rect.width - drag.baseLeft
+    const minY = -drag.baseTop
+    const maxY = window.innerHeight - rect.height - drag.baseTop
+    const requestedX = drag.origin.x + event.clientX - drag.startX
+    const requestedY = drag.origin.y + event.clientY - drag.startY
+    const position = {
+      x: maxX < minX ? (minX + maxX) / 2 : Math.max(minX, Math.min(maxX, requestedX)),
+      y: maxY < minY ? (minY + maxY) / 2 : Math.max(minY, Math.min(maxY, requestedY)),
+    }
+    const next = { ...hudPositionsRef.current, [drag.id]: position }
+    hudPositionsRef.current = next
+    setHudPositions(next)
+  }
+
+  function endHudDrag(event: ReactPointerEvent<HTMLElement>) {
+    const drag = activeHudDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    activeHudDragRef.current = null
+    try {
+      if (drag.handle.hasPointerCapture(event.pointerId)) drag.handle.releasePointerCapture(event.pointerId)
+    } catch (error) {
+      console.warn('FIZA could not release the HUD drag pointer:', error)
+    }
+    setActiveHudPanel(null)
+    window.requestAnimationFrame(clampHudCards)
+  }
+
+  function updateChatInput(value: string) {
+    setInput(value)
+    setIsTyping(true)
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current)
+    typingTimeoutRef.current = setTimeout(() => setIsTyping(false), 1800)
+  }
+
+  const hudHidden = hudFocusMode || idleReceded
+  function toggleHudFocus() {
+    const shouldHide = !hudHidden
+    setHudFocusMode(shouldHide)
+    setIdleReceded(false)
+  }
+
+  function resetHudLayout() {
+    const reset = { ...DEFAULT_HUD_POSITIONS }
+    hudPositionsRef.current = reset
+    setHudPositions(reset)
+  }
+
+  useEffect(() => {
+    const activeVideo = hologramViewport === 'mobile'
+      ? mobileHologramRef.current
+      : hologramViewport === 'desktop'
+        ? desktopHologramRef.current
+        : null
+    const inactiveVideo = hologramViewport === 'mobile'
+      ? desktopHologramRef.current
+      : mobileHologramRef.current
+    if (inactiveVideo) {
+      inactiveVideo.pause()
+      inactiveVideo.removeAttribute('src')
+      inactiveVideo.load()
+    }
+    if (!activeVideo) return
+    if (prefersReducedMotion) {
+      activeVideo.pause()
+      return
+    }
+    void activeVideo.play().catch((error: unknown) => {
+      console.info('FIZA hologram playback could not start:', error)
+    })
+  }, [hologramViewport, prefersReducedMotion])
 
   useEffect(() => {
     liveMicEnabledRef.current = liveMicEnabled
   }, [liveMicEnabled])
   useEffect(() => {
+    voiceLockEnabledRef.current = voiceLockEnabled
+  }, [voiceLockEnabled])
+  useEffect(() => {
     speakingRef.current = isSpeaking
   }, [isSpeaking])
 
   const refreshWorkspaceData = useCallback(async () => {
-    const [memoryResponse, taskResponse] = await Promise.all([
+    const [memoryResponse, taskResponse, journalResponse] = await Promise.all([
       fetch('/api/admin/memories'),
       fetch('/api/admin/tasks'),
+      fetch('/api/admin/journal'),
     ])
-    const [memoryResult, taskResult] = (await Promise.all([
+    const [memoryResult, taskResult, journalResult] = (await Promise.all([
       memoryResponse.json(),
       taskResponse.json(),
+      journalResponse.json(),
     ])) as [
       { memories?: Memory[]; error?: string },
-      { tasks?: AdminTask[]; error?: string },
+      { tasks?: AdminTask[]; reminderGreeting?: string; error?: string },
+      { entries?: JournalEntry[]; error?: string },
     ]
-    if (memoryResponse.status === 401 || taskResponse.status === 401) {
+    if (memoryResponse.status === 401 || taskResponse.status === 401 || journalResponse.status === 401) {
       setAuthenticated(false)
       throw new Error('Your admin session has expired.')
     }
     if (!memoryResponse.ok) throw new Error(memoryResult.error || 'Could not load saved memories.')
     if (!taskResponse.ok) throw new Error(taskResult.error || 'Could not load tasks and notes.')
+    if (!journalResponse.ok) throw new Error(journalResult.error || 'Could not load journal entries.')
     setMemories(memoryResult.memories ?? [])
     setTasks(taskResult.tasks ?? [])
+    setReminderGreeting(taskResult.reminderGreeting ?? '')
+    setJournalEntries(journalResult.entries ?? [])
   }, [])
 
   const prepareAudioOutput = useCallback(() => {
@@ -178,6 +739,162 @@ export function AdminWorkspace() {
     }
   }, [prepareAudioOutput])
 
+  const playSoftChime = useCallback(() => {
+    try {
+      const context = prepareAudioOutput()
+      if (!context) return
+      const play = () => {
+        const now = context.currentTime
+        for (const [index, frequency] of [659.25, 880].entries()) {
+          const oscillator = context.createOscillator()
+          const gain = context.createGain()
+          const startAt = now + index * 0.13
+          oscillator.type = 'sine'
+          oscillator.frequency.value = frequency
+          gain.gain.setValueAtTime(0.0001, startAt)
+          gain.gain.exponentialRampToValueAtTime(0.045, startAt + 0.035)
+          gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.34)
+          oscillator.connect(gain)
+          gain.connect(context.destination)
+          oscillator.start(startAt)
+          oscillator.stop(startAt + 0.36)
+        }
+      }
+      if (context.state === 'suspended') {
+        void context.resume().then(play).catch((error: unknown) => {
+          console.info('FIZA could not play the reminder chime:', error)
+        })
+      } else {
+        play()
+      }
+    } catch (error) {
+      console.info('FIZA could not prepare the reminder chime:', error)
+    }
+  }, [prepareAudioOutput])
+
+  const checkTaskReminders = useCallback(async () => {
+    if (!authenticated) return
+    try {
+      const response = await fetch('/api/admin/tasks')
+      const result = (await response.json()) as { tasks?: AdminTask[]; error?: string }
+      if (response.status === 401) {
+        setAuthenticated(false)
+        return
+      }
+      if (!response.ok) throw new Error(result.error || 'Could not check task reminders.')
+      const currentTasks = result.tasks ?? []
+      setTasks(currentTasks)
+      if (!('Notification' in window) || Notification.permission !== 'granted') return
+
+      const dueTasks = currentTasks.filter((task) =>
+        task.status === 'pending' &&
+        task.due_at &&
+        Number.isFinite(new Date(task.due_at).getTime()) &&
+        new Date(task.due_at).getTime() <= Date.now() &&
+        !remindedTaskIdsRef.current.has(task.id),
+      )
+      if (dueTasks.length === 0) return
+      const seen = new Set(remindedTaskIdsRef.current)
+      for (const task of dueTasks) {
+        new Notification('FIZA reminder', {
+          body: task.title,
+          tag: `fiza-task-${task.id}`,
+        })
+        seen.add(task.id)
+      }
+      remindedTaskIdsRef.current = seen
+      window.localStorage.setItem(REMINDED_TASKS_STORAGE_KEY, JSON.stringify([...seen]))
+      playSoftChime()
+    } catch (error) {
+      console.error('FIZA could not check task reminders:', error)
+    }
+  }, [authenticated, playSoftChime])
+
+  useEffect(() => {
+    if (!authenticated) return
+    void checkTaskReminders()
+    const interval = window.setInterval(() => void checkTaskReminders(), 30_000)
+    return () => window.clearInterval(interval)
+  }, [authenticated, checkTaskReminders])
+
+  async function enableAlerts() {
+    if (!('Notification' in window)) {
+      setNotificationPermission('unsupported')
+      return
+    }
+    try {
+      const permission = await Notification.requestPermission()
+      setNotificationPermission(permission)
+      if (permission === 'granted') {
+        unlockAudioContext()
+        void checkTaskReminders()
+      }
+    } catch (error) {
+      console.error('FIZA could not request notification permission:', error)
+      setVoiceError('Could not enable browser notifications.')
+    }
+  }
+
+  const applyTimerAction = useCallback((
+    action: 'start' | 'pause' | 'reset',
+    minutes?: number,
+    label?: string,
+  ) => {
+    setFocusTimer((current) => {
+      if (action === 'reset') {
+        const totalSeconds = current.totalSeconds || 25 * 60
+        return { remainingSeconds: totalSeconds, totalSeconds, isRunning: false, label: current.label, endsAt: null }
+      }
+      if (action === 'pause') {
+        const remainingSeconds = current.endsAt
+          ? Math.max(0, Math.ceil((current.endsAt - Date.now()) / 1000))
+          : current.remainingSeconds
+        return { ...current, remainingSeconds, isRunning: false, endsAt: null }
+      }
+      const totalSeconds = Math.max(1, Math.min(180, minutes ?? 25)) * 60
+      return {
+        remainingSeconds: totalSeconds,
+        totalSeconds,
+        isRunning: true,
+        label: label?.trim().slice(0, 48) || 'Focus',
+        endsAt: Date.now() + totalSeconds * 1000,
+      }
+    })
+  }, [])
+
+  useEffect(() => {
+    const endsAt = focusTimer.endsAt
+    if (!endsAt) return
+    let finished = false
+    const updateCountdown = () => {
+      const remainingSeconds = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000))
+      setFocusTimer((current) => current.endsAt === endsAt
+        ? { ...current, remainingSeconds, isRunning: remainingSeconds > 0, endsAt: remainingSeconds > 0 ? endsAt : null }
+        : current)
+      if (remainingSeconds !== 0 || finished) return
+      finished = true
+      playSoftChime()
+      if (
+        !voiceOutputActiveRef.current &&
+        !isSendingRef.current &&
+        'speechSynthesis' in window &&
+        !window.speechSynthesis.speaking
+      ) {
+        const reminder = new SpeechSynthesisUtterance('Your focus session is complete. Take a short break, Ishfaq.')
+        reminder.lang = 'en-PK'
+        reminder.rate = 0.94
+        window.speechSynthesis.speak(reminder)
+      }
+    }
+    updateCountdown()
+    const interval = window.setInterval(updateCountdown, 500)
+    return () => window.clearInterval(interval)
+  }, [focusTimer.endsAt, playSoftChime])
+
+  useEffect(() => {
+    if (!authenticated && focusTimer.isRunning) applyTimerAction('pause')
+  }, [authenticated, applyTimerAction, focusTimer.isRunning])
+
   useEffect(() => {
     if (!authenticated || !liveMicEnabled) {
       stopVoiceRecordingRef.current(false)
@@ -193,9 +910,21 @@ export function AdminWorkspace() {
     let analyser: AnalyserNode | null = null
     let silenceGain: GainNode | null = null
     let lastVoiceAt = 0
+    let recordingStartedAt = 0
+    let voiceAboveFloorMs = 0
+    let lastVoiceSampleAt = 0
+    let voiceConfirmed = false
+    let signaturePitchTotal = 0
+    let signatureCentroidTotal = 0
+    let signatureFrameCount = 0
+    let lastSignatureSampleAt = 0
     let bargeInStartedAt = 0
-    let bargeInConfirmed = false
+    let recorderStopRequested = false
     let recorderFailed = false
+    let noiseFloor = 0.006
+    let noiseCalibrationComplete = false
+    const noiseSamples: number[] = []
+    const calibrationStartedAt = performance.now()
 
     const updateListeningState = (listening: boolean) => {
       if (listeningStateRef.current === listening) return
@@ -206,14 +935,16 @@ export function AdminWorkspace() {
     const stopRecording = (submit: boolean) => {
       const recorder = mediaRecorderRef.current
       if (!recorder || recorder.state !== 'recording') {
-        if (!submit) voiceCapturePendingRef.current = false
+        if (!submit && !recorderStopRequested) voiceCapturePendingRef.current = false
         return
       }
       submitRecordingOnStopRef.current = submit
-      voiceCapturePendingRef.current = submit
+      voiceCapturePendingRef.current = true
+      recorderStopRequested = true
       try {
         recorder.stop()
       } catch (error) {
+        recorderStopRequested = false
         recorderFailed = true
         voiceCapturePendingRef.current = false
         submitRecordingOnStopRef.current = false
@@ -232,8 +963,16 @@ export function AdminWorkspace() {
       recordedChunksRef.current = []
       submitRecordingOnStopRef.current = false
       lastVoiceAt = performance.now()
+      lastVoiceSampleAt = lastVoiceAt
+      voiceAboveFloorMs = 0
+      voiceConfirmed = false
+      signaturePitchTotal = 0
+      signatureCentroidTotal = 0
+      signatureFrameCount = 0
+      lastSignatureSampleAt = 0
       try {
         recorder.start()
+        recordingStartedAt = performance.now()
       } catch (error) {
         recorderFailed = true
         console.error('Could not start FIZA voice recording:', error)
@@ -270,7 +1009,7 @@ export function AdminWorkspace() {
         source = audioContext.createMediaStreamSource(stream)
         analyser = audioContext.createAnalyser()
         silenceGain = audioContext.createGain()
-        analyser.fftSize = 512
+        analyser.fftSize = 2048
         analyser.smoothingTimeConstant = 0
         silenceGain.gain.value = 0
         source.connect(analyser)
@@ -294,9 +1033,19 @@ export function AdminWorkspace() {
         recorder.addEventListener('stop', () => {
           const chunks = recordedChunksRef.current
           const shouldSubmit = submitRecordingOnStopRef.current
+          const signature = signatureFrameCount > 0
+            ? {
+                averagePitchHz: signaturePitchTotal / signatureFrameCount,
+                spectralCentroidHz: signatureCentroidTotal / signatureFrameCount,
+              }
+            : undefined
           recordedChunksRef.current = []
+          signaturePitchTotal = 0
+          signatureCentroidTotal = 0
+          signatureFrameCount = 0
+          recorderStopRequested = false
           submitRecordingOnStopRef.current = false
-          if (mediaRecorderRef.current === recorder) mediaRecorderRef.current = null
+          recordingStartedAt = 0
           voiceCapturePendingRef.current = false
           if (!shouldSubmit || chunks.length === 0) return
 
@@ -306,7 +1055,7 @@ export function AdminWorkspace() {
             .split(';', 1)[0]
             .trim()
             .toLowerCase()
-          sendAudioRef.current({ blob, mimeType: normalizedMimeType })
+          sendAudioRef.current({ blob, mimeType: normalizedMimeType, signature })
         })
         recorder.addEventListener('error', () => {
           recorderFailed = true
@@ -334,39 +1083,81 @@ export function AdminWorkspace() {
           const now = performance.now()
           const recorder = mediaRecorderRef.current
           const assistantOutputActive = speakingRef.current || voiceOutputActiveRef.current
+          if (!noiseCalibrationComplete) {
+            if (level < 0.1) noiseSamples.push(level)
+            if (now - calibrationStartedAt >= NOISE_CALIBRATION_MS) {
+              if (noiseSamples.length > 0) {
+                noiseSamples.sort((first, second) => first - second)
+                noiseFloor = noiseSamples[Math.floor(noiseSamples.length * 0.2)]
+              }
+              noiseFloor = Math.min(0.04, Math.max(0.003, noiseFloor))
+              noiseCalibrationComplete = true
+            }
+          }
+
+          const voiceStartThreshold = Math.max(0.018, noiseFloor * 3.2)
+          const voiceContinueThreshold = Math.max(0.01, noiseFloor * 1.9)
+          const bargeInThreshold = Math.max(0.055, noiseFloor * 4)
+          if (voiceLockEnabledRef.current &&
+              recorder?.state === 'recording' &&
+              level >= voiceContinueThreshold &&
+              now - lastSignatureSampleAt >= 100) {
+            const signature = analyzeVoiceFrame(samples, audioContext.sampleRate)
+            if (signature) {
+              signaturePitchTotal += signature.averagePitchHz
+              signatureCentroidTotal += signature.spectralCentroidHz
+              signatureFrameCount += 1
+            }
+            lastSignatureSampleAt = now
+          }
 
           if (assistantOutputActive) {
             updateListeningState(false)
-            if (mediaRecorderRef.current?.state === 'recording') stopRecording(false)
-            if (level >= BARGE_IN_START_THRESHOLD) {
+            if (level >= bargeInThreshold) {
               if (!bargeInStartedAt) {
                 bargeInStartedAt = now
                 beginRecording()
               }
               if (now - bargeInStartedAt >= BARGE_IN_CONFIRM_MS) {
                 bargeInStartedAt = 0
+                voiceConfirmed = true
+                voiceAboveFloorMs = VOICE_CONFIRM_MS
                 interruptAssistantRef.current()
-                bargeInConfirmed = true
                 updateListeningState(true)
               }
             } else {
-              if (bargeInStartedAt && !bargeInConfirmed) stopRecording(false)
+              if (bargeInStartedAt) stopRecording(false)
               bargeInStartedAt = 0
             }
           } else if (isSendingRef.current || voiceCapturePendingRef.current) {
             bargeInStartedAt = 0
-            bargeInConfirmed = false
             updateListeningState(false)
             if (mediaRecorderRef.current?.state === 'recording') stopRecording(false)
           } else {
             bargeInStartedAt = 0
-            bargeInConfirmed = false
             updateListeningState(true)
 
+            if (noiseCalibrationComplete && recorder?.state !== 'recording' && level < voiceStartThreshold) {
+              noiseFloor = Math.min(0.04, Math.max(0.003, noiseFloor * 0.98 + level * 0.02))
+            }
+
             if (recorder?.state === 'recording') {
-              if (level >= VOICE_CONTINUE_THRESHOLD) lastVoiceAt = now
-              else if (now - lastVoiceAt >= VOICE_SILENCE_MS) stopRecording(true)
-            } else if (level >= VOICE_START_THRESHOLD) {
+              if (now - recordingStartedAt >= MAX_RECORDING_MS) {
+                stopRecording(voiceConfirmed)
+              } else if (level >= voiceContinueThreshold) {
+                voiceAboveFloorMs += Math.min(50, Math.max(0, now - lastVoiceSampleAt))
+                lastVoiceSampleAt = now
+                lastVoiceAt = now
+                if (!voiceConfirmed && voiceAboveFloorMs >= VOICE_CONFIRM_MS) voiceConfirmed = true
+              } else if (!voiceConfirmed && now - lastVoiceAt >= VOICE_SPIKE_GRACE_MS) {
+                stopRecording(false)
+                lastVoiceSampleAt = now
+              } else if (voiceConfirmed && now - lastVoiceAt >= VOICE_SILENCE_MS) {
+                stopRecording(true)
+              } else {
+                lastVoiceSampleAt = now
+              }
+            } else if (noiseCalibrationComplete && level >= voiceStartThreshold) {
               beginRecording()
             }
           }
@@ -454,44 +1245,6 @@ export function AdminWorkspace() {
   }, [messages])
 
   useEffect(() => {
-    const video = videoRef.current
-    if (!video || !authenticated) return
-
-    if (isSpeaking) {
-      video.style.removeProperty('transition')
-      video.style.removeProperty('opacity')
-      video.loop = true
-      video.playbackRate = 1
-      void video.play().catch((error: unknown) => {
-        console.error('Could not resume FIZA avatar video:', error)
-      })
-      return
-    }
-
-    video.loop = false
-    video.playbackRate = 0.6
-    video.style.setProperty('transition', 'none')
-    video.style.opacity = '0'
-    const holdListeningFrame = () => {
-      video.pause()
-      if (video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0) {
-        const neutralFrame = Math.min(0.2, Math.max(0, video.duration - 0.05))
-        if (Math.abs(video.currentTime - neutralFrame) > 0.03) video.currentTime = neutralFrame
-      }
-    }
-    if (video.readyState >= 1) holdListeningFrame()
-    else video.addEventListener('loadedmetadata', holdListeningFrame, { once: true })
-    const fadeInFrame = requestAnimationFrame(() => {
-      video.style.removeProperty('transition')
-      video.style.removeProperty('opacity')
-    })
-    return () => {
-      cancelAnimationFrame(fadeInFrame)
-      video.removeEventListener('loadedmetadata', holdListeningFrame)
-    }
-  }, [authenticated, isSpeaking])
-
-  useEffect(() => {
     const canvas = canvasRef.current
     const context = canvas?.getContext('2d')
     if (!canvas || !context) return
@@ -499,8 +1252,16 @@ export function AdminWorkspace() {
     let animationFrame = 0
     let width = 0
     let height = 0
+    const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
     const waveform = new Uint8Array(256)
     waveform.fill(128)
+    const updateHologramEnergy = (energy: number) => {
+      for (const video of [desktopHologramRef.current, mobileHologramRef.current]) {
+        if (!video) continue
+        video.style.setProperty('--hologram-brightness', (0.94 + energy * 0.34).toFixed(2))
+        video.style.setProperty('--hologram-glow', `${(4 + energy * 18).toFixed(1)}px`)
+      }
+    }
     const resize = () => {
       const bounds = canvas.getBoundingClientRect()
       const scale = window.devicePixelRatio || 1
@@ -516,10 +1277,18 @@ export function AdminWorkspace() {
     observer.observe(canvas)
 
     const draw = () => {
-      animationFrame = requestAnimationFrame(draw)
       context.clearRect(0, 0, width, height)
       const analyser = analyserRef.current
       if (analyser) analyser.getByteTimeDomainData(waveform)
+      let sumSquares = 0
+      for (const sample of waveform) {
+        const normalized = (sample - 128) / 128
+        sumSquares += normalized * normalized
+      }
+      const energy = speakingRef.current && analyser
+        ? Math.min(1, Math.sqrt(sumSquares / waveform.length) * 3.5)
+        : 0
+      updateHologramEnergy(energy)
       context.beginPath()
       for (let x = 0; x < width; x += 2) {
         const sample = waveform[Math.floor((x / Math.max(width, 1)) * waveform.length)] ?? 128
@@ -533,11 +1302,18 @@ export function AdminWorkspace() {
       context.shadowBlur = 14
       context.shadowColor = '#22d3ee'
       context.stroke()
+      if (!motionPreference.matches) animationFrame = requestAnimationFrame(draw)
     }
     draw()
 
+    const onMotionPreferenceChange = () => {
+      cancelAnimationFrame(animationFrame)
+      draw()
+    }
+    motionPreference.addEventListener('change', onMotionPreferenceChange)
     return () => {
       cancelAnimationFrame(animationFrame)
+      motionPreference.removeEventListener('change', onMotionPreferenceChange)
       observer.disconnect()
     }
   }, [authenticated])
@@ -732,9 +1508,10 @@ export function AdminWorkspace() {
     isSendingRef.current = false
     setIsSending(false)
     setIsSpeaking(false)
-    listeningStateRef.current = false
-    setIsListening(false)
-  }, [cleanupActiveAudio])
+    const shouldListen = authenticated && liveMicEnabledRef.current
+    listeningStateRef.current = shouldListen
+    setIsListening(shouldListen)
+  }, [authenticated, cleanupActiveAudio])
 
   useEffect(() => {
     interruptAssistantRef.current = interruptAssistant
@@ -768,26 +1545,11 @@ export function AdminWorkspace() {
     }
   }
 
-  function activateLiveMic() {
-    liveMicInitializedRef.current = true
-    liveMicEnabledRef.current = true
-    setLiveMicEnabled(true)
-  }
-
-  function handleFirstInteraction(event: PointerEvent<HTMLElement>) {
-    if (!authenticated) return
-    unlockAudioContext()
-    if (liveMicInitializedRef.current) return
-    const target = event.target
-    if (target instanceof HTMLElement && target.closest('[data-live-control]')) return
-    activateLiveMic()
-  }
-
   function toggleLiveMic() {
     const enabled = !liveMicEnabledRef.current
-    liveMicInitializedRef.current = true
     liveMicEnabledRef.current = enabled
     setLiveMicEnabled(enabled)
+    if (enabled) setWakeWordEnabled(true)
     setVoiceError('')
     if (!enabled) {
       stopVoiceRecordingRef.current(true)
@@ -796,11 +1558,69 @@ export function AdminWorkspace() {
     }
   }
 
+  function toggleWakeWord() {
+    if (!liveMicEnabled) return
+    setWakeWordEnabled((enabled) => !enabled)
+  }
+
+  function toggleVoiceLock() {
+    if (!voiceProfile) return
+    const enabled = !voiceLockEnabled
+    try {
+      window.localStorage.setItem(VOICE_LOCK_STORAGE_KEY, String(enabled))
+      setVoiceLockEnabled(enabled)
+    } catch (error) {
+      console.error('FIZA could not save the voice-lock setting:', error)
+      setVoiceError('Could not save the voice-lock setting on this device.')
+    }
+  }
+
+  function clearVoiceProfile() {
+    try {
+      window.localStorage.removeItem(VOICE_PROFILE_STORAGE_KEY)
+      window.localStorage.removeItem(VOICE_LOCK_STORAGE_KEY)
+      setVoiceProfile(null)
+      setVoiceLockEnabled(false)
+    } catch (error) {
+      console.error('FIZA could not remove the local voice profile:', error)
+      setVoiceError('Could not remove the voice profile from this device.')
+    }
+  }
+
+  async function registerMyVoice() {
+    if (liveMicEnabled || isRegisteringVoice) return
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setVoiceError('Voice enrollment is not supported in this browser.')
+      return
+    }
+
+    setIsRegisteringVoice(true)
+    setVoiceError('')
+    let stream: MediaStream | null = null
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+      voiceEnrollmentStreamRef.current = stream
+      const signature = await captureVoiceSignature(stream)
+      window.localStorage.setItem(VOICE_PROFILE_STORAGE_KEY, JSON.stringify(signature))
+      window.localStorage.setItem(VOICE_LOCK_STORAGE_KEY, 'true')
+      setVoiceProfile(signature)
+      setVoiceLockEnabled(true)
+    } catch (error) {
+      console.error('FIZA voice enrollment failed:', error)
+      setVoiceError(error instanceof Error ? error.message : 'Could not register your voice.')
+    } finally {
+      stream?.getTracks().forEach((track) => track.stop())
+      if (voiceEnrollmentStreamRef.current === stream) voiceEnrollmentStreamRef.current = null
+      setIsRegisteringVoice(false)
+    }
+  }
+
   async function lockWorkspace() {
     interruptAssistant()
     stopVoiceRecordingRef.current(false)
     liveMicEnabledRef.current = false
-    liveMicInitializedRef.current = true
     setLiveMicEnabled(false)
     listeningStateRef.current = false
     setIsListening(false)
@@ -812,6 +1632,9 @@ export function AdminWorkspace() {
       setMessages([])
       setMemories([])
       setTasks([])
+      setJournalEntries([])
+      setReminderGreeting('')
+      applyTimerAction('pause')
       window.location.assign('/')
     } catch (error) {
       setVoiceError(error instanceof Error ? error.message : 'Could not lock the admin session.')
@@ -821,8 +1644,9 @@ export function AdminWorkspace() {
   const sendMessage = useCallback(async (text: string, recording?: VoiceRecording) => {
     const content = text.trim()
     if ((!content && !recording) || !authenticated) return
-    if (isSendingRef.current) return
-    if (voiceOutputActiveRef.current || activeAudioRef.current) interruptAssistantRef.current()
+    if (isSendingRef.current || voiceOutputActiveRef.current || activeAudioRef.current) {
+      interruptAssistantRef.current()
+    }
     const requestId = ++chatRequestIdRef.current
     voiceAttemptRef.current += 1
     const userPlaceholderId = `pending-user-${requestId}`
@@ -845,12 +1669,33 @@ export function AdminWorkspace() {
       const requestBody: {
         content: string
         audio?: { data: string; mimeType: string }
+        location?: { latitude: number; longitude: number }
+        wakeWordEnabled?: boolean
       } = { content }
+      if (locationRef.current) requestBody.location = locationRef.current
       if (recording) {
+        if (voiceLockEnabled) {
+          if (!voiceProfile) {
+            setMessages((current) => current.filter((message) => message.id !== userPlaceholderId))
+            setVoiceError('Register your voice before enabling Voice Lock.')
+            return
+          }
+          if (!recording.signature) {
+            setMessages((current) => current.filter((message) => message.id !== userPlaceholderId))
+            setVoiceError('Could not analyze this voice clip. Try again or turn off Voice Lock.')
+            return
+          }
+          if (chatRequestIdRef.current !== requestId) return
+          if (!voiceSignaturesMatch(voiceProfile, recording.signature)) {
+            setMessages((current) => current.filter((message) => message.id !== userPlaceholderId))
+            return
+          }
+        }
         requestBody.audio = {
           data: await blobToBase64(recording.blob),
           mimeType: recording.mimeType,
         }
+        requestBody.wakeWordEnabled = wakeWordEnabled
       }
       if (chatRequestIdRef.current !== requestId) return
 
@@ -872,18 +1717,37 @@ export function AdminWorkspace() {
         const result = (await response.json().catch(() => null)) as { error?: string } | null
         throw new Error(result?.error || 'FIZA could not respond.')
       }
+      if (response.headers.get('content-type')?.includes('application/json')) {
+        const result = (await response.json()) as { ignored?: boolean; error?: string }
+        if (result.ignored === true) {
+          setMessages((current) => current.filter((message) => message.id !== userPlaceholderId))
+          return
+        }
+        throw new Error(result.error || 'FIZA returned an unexpected response.')
+      }
       if (!response.body) throw new Error('FIZA returned an empty response stream.')
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let pending = ''
       let receivedDone = false
+      let workspaceRefreshStarted = false
+      const refreshWorkspace = () => {
+        if (workspaceRefreshStarted) return
+        workspaceRefreshStarted = true
+        void refreshWorkspaceData().catch((error: unknown) => {
+          setVoiceError(error instanceof Error ? error.message : 'Could not refresh FIZA workspace data.')
+        })
+      }
 
       const handleEvent = (line: string) => {
         if (!line.trim()) return
         const event = JSON.parse(line) as
           | { type: 'user'; message: Message }
           | { type: 'token'; text: string }
-          | { type: 'done'; message: Message }
+          | { type: 'workspace' }
+          | { type: 'mood'; mood: FizaMood }
+          | { type: 'timer'; action: 'start' | 'pause' | 'reset'; minutes?: number; label?: string }
+          | { type: 'done'; message: Message; mood: FizaMood }
           | { type: 'error'; error: string }
         if (event.type === 'user') {
           setMessages((current) => current.map((message) =>
@@ -902,8 +1766,15 @@ export function AdminWorkspace() {
             return [...current, { id: assistantPlaceholderId, role: 'assistant', content: event.text }]
           })
           queueAssistantText(event.text)
+        } else if (event.type === 'workspace') {
+          refreshWorkspace()
+        } else if (event.type === 'mood') {
+          setMood(event.mood)
+        } else if (event.type === 'timer') {
+          applyTimerAction(event.action, event.minutes, event.label)
         } else if (event.type === 'done') {
           receivedDone = true
+          setMood(event.mood)
           setMessages((current) => {
             const exists = current.some((message) => message.id === assistantPlaceholderId)
             return exists
@@ -912,9 +1783,7 @@ export function AdminWorkspace() {
           })
           audioQueueDoneRef.current = true
           queueAssistantText('', true)
-          void refreshWorkspaceData().catch((error: unknown) => {
-            setVoiceError(error instanceof Error ? error.message : 'Could not refresh FIZA workspace data.')
-          })
+          refreshWorkspace()
         } else {
           receivedDone = true
           setVoiceError(event.error)
@@ -953,7 +1822,7 @@ export function AdminWorkspace() {
         setIsSending(false)
       }
     }
-  }, [authenticated, refreshWorkspaceData])
+  }, [applyTimerAction, authenticated, refreshWorkspaceData, voiceLockEnabled, voiceProfile, wakeWordEnabled])
 
   useEffect(() => {
     sendAudioRef.current = (recording) => void sendMessage('', recording)
@@ -986,6 +1855,28 @@ export function AdminWorkspace() {
       setVoiceError(error instanceof Error ? error.message : 'Could not delete the saved memory.')
     } finally {
       setDeletingMemoryId('')
+    }
+  }
+
+  async function deleteJournalEntry(entryId: string) {
+    setDeletingJournalId(entryId)
+    try {
+      const response = await fetch('/api/admin/journal', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: entryId }),
+      })
+      const result = (await response.json()) as { error?: string }
+      if (response.status === 401) {
+        setAuthenticated(false)
+        throw new Error(result.error || 'Your admin session has expired.')
+      }
+      if (!response.ok) throw new Error(result.error || 'Could not delete the journal entry.')
+      setJournalEntries((current) => current.filter((entry) => entry.id !== entryId))
+    } catch (error) {
+      setVoiceError(error instanceof Error ? error.message : 'Could not delete the journal entry.')
+    } finally {
+      setDeletingJournalId('')
     }
   }
 
@@ -1044,26 +1935,50 @@ export function AdminWorkspace() {
 
   return (
     <main
-      className="admin-shell"
-      onPointerDownCapture={handleFirstInteraction}
+      className={`admin-shell ${hudHidden ? 'is-hud-receded' : ''}`}
+      data-mood={mood}
+      onPointerMoveCapture={moveHudDrag}
+      onPointerUpCapture={endHudDrag}
+      onPointerCancelCapture={endHudDrag}
       onClickCapture={unlockAudioContext}
     >
       <video
-        ref={videoRef}
-        className={`admin-avatar-video ${isSpeaking ? 'is-speaking' : 'is-listening'}`}
-        src="/fiza-avatar.mp4"
-        autoPlay
-        loop={isSpeaking}
+        ref={desktopHologramRef}
+        className={`admin-hologram-video admin-hologram-desktop hidden md:block ${isSpeaking ? 'is-speaking' : ''}`}
+        src={hologramViewport === 'desktop' ? '/fiza-eyes-desktop.mp4' : undefined}
+        autoPlay={hologramViewport === 'desktop' && !prefersReducedMotion}
+        loop
         muted
         playsInline
-        preload="auto"
-        onCanPlay={() => {
-          const video = videoRef.current
-          if (isSpeaking && video?.paused) void video.play().catch(() => undefined)
-        }}
+        preload="none"
       />
-      <div className="admin-vignette" aria-hidden="true" />
-      <div className="admin-grid-overlay" aria-hidden="true" />
+      <video
+        ref={mobileHologramRef}
+        className={`admin-hologram-video admin-hologram-mobile block md:hidden ${isSpeaking ? 'is-speaking' : ''}`}
+        src={hologramViewport === 'mobile' ? '/fiza-orb-mobile.mp4' : undefined}
+        autoPlay={hologramViewport === 'mobile' && !prefersReducedMotion}
+        loop
+        muted
+        playsInline
+        preload="none"
+      />
+      <div className="admin-hud-controls">
+        {!hudHidden && (
+          <button className="admin-hud-reset" type="button" onClick={resetHudLayout}>
+            RESET LAYOUT
+          </button>
+        )}
+        <button
+          className={`admin-hud-toggle ${hudHidden ? 'is-off' : ''}`}
+          type="button"
+          data-hud-toggle
+          onClick={toggleHudFocus}
+          aria-pressed={!hudHidden}
+          aria-label={hudHidden ? 'Show the FIZA HUD panels' : 'Hide panels and focus on the hologram'}
+        >
+          HUD: {hudHidden ? 'OFF' : 'ON'}
+        </button>
+      </div>
       <header className="admin-topbar">
         <a className="admin-wordmark" href="/" aria-label="FIZA Admin Command Center">
           <span className="admin-brand-mark"><AudioLines size={20} /></span>
@@ -1100,8 +2015,18 @@ export function AdminWorkspace() {
       </header>
 
       <section className="admin-dashboard" aria-label="FIZA command center dashboard">
-        <aside className="admin-panel admin-status-panel backdrop-blur-md">
-          <div className="admin-panel-heading"><span>ASSISTANT STATUS</span><Radio size={16} /></div>
+        <aside
+          className={`admin-panel admin-status-panel backdrop-blur-md ${activeHudPanel === 'status' ? 'is-dragging' : ''}`}
+          data-hud-card="status"
+          style={getHudCardStyle('status')}
+        >
+          <div className="admin-panel-heading">
+            <span>ASSISTANT STATUS</span>
+            <button className="admin-drag-handle" type="button" onPointerDown={(event) => startHudDrag('status', event)} aria-label="Drag status panel" title="Drag status panel">
+              <Grip size={14} />
+            </button>
+            <Radio size={16} />
+          </div>
           <div className="admin-identity">
             <span className="admin-avatar-orb"><AudioLines size={24} /></span>
             <div><h2>FIZA</h2><p>AI ASSISTANT</p></div>
@@ -1113,17 +2038,67 @@ export function AdminWorkspace() {
           <div className="admin-meter"><i style={{ width: '86%' }} /></div>
           <div className="admin-metric-label"><span>VOICE CHANNEL</span><span>{voiceStatus}</span></div>
           <div className="admin-meter"><i className={isSpeaking ? 'is-speaking' : ''} style={{ width: isSpeaking ? '92%' : isListening ? '68%' : '24%' }} /></div>
+          <details className="admin-voice-settings">
+            <summary>VOICE SETTINGS</summary>
+            <div className="admin-voice-settings-panel">
+              <button
+                className={`admin-voice-setting-button ${wakeWordEnabled ? 'is-on' : ''}`}
+                type="button"
+                onClick={toggleWakeWord}
+                disabled={!liveMicEnabled}
+                aria-pressed={wakeWordEnabled}
+                title={liveMicEnabled ? 'Ignore speech not addressed to FIZA' : 'Turn on Live Mic to change this setting'}
+              >
+                WAKE WORD: {wakeWordEnabled ? 'ON' : 'OFF'}
+              </button>
+              <button
+                className={`admin-voice-setting-button ${voiceLockEnabled ? 'is-on' : ''}`}
+                type="button"
+                onClick={toggleVoiceLock}
+                disabled={!voiceProfile}
+                aria-pressed={voiceLockEnabled}
+                title={voiceProfile ? 'Compare incoming speech with your local voice profile' : 'Register your voice first'}
+              >
+                VOICE LOCK: {voiceLockEnabled ? 'ON' : 'OFF'}
+              </button>
+              <button
+                className="admin-voice-setting-button"
+                type="button"
+                onClick={() => void registerMyVoice()}
+                disabled={liveMicEnabled || isRegisteringVoice}
+                title={liveMicEnabled ? 'Turn off Live Mic before registering your voice' : 'Record a three-second local voice sample'}
+              >
+                {isRegisteringVoice ? 'RECORDING 3-SECOND SAMPLE...' : 'REGISTER MY VOICE'}
+              </button>
+              {voiceProfile && (
+                <button className="admin-voice-setting-remove" type="button" onClick={clearVoiceProfile}>
+                  REMOVE LOCAL PROFILE
+                </button>
+              )}
+              <p>Approximate pitch/spectrum match only; profile stays on this device and is not secure identity verification.</p>
+            </div>
+          </details>
           <div className="admin-panel-foot"><span>CORE TEMP</span><span>36.8°C</span></div>
         </aside>
 
-        <section className={`admin-avatar-stage ${isSpeaking ? 'is-speaking' : ''}`} aria-label="FIZA avatar">
+        <section className={`admin-avatar-stage ${isSpeaking ? 'is-speaking' : ''}`} aria-label="FIZA hologram">
           <div className="admin-voice-glow" aria-hidden="true" />
           <div className="admin-video-caption"><span className="admin-live-dot" /> FIZA // {voiceStatus}</div>
           <canvas ref={canvasRef} className="admin-waveform" aria-label={isSpeaking ? 'FIZA voice waveform' : 'Voice waveform standby'} />
         </section>
 
-        <aside className="admin-panel admin-radar-panel backdrop-blur-md">
-          <div className="admin-panel-heading"><span>LIVE TELEMETRY</span><span className="admin-live-dot" /></div>
+        <aside
+          className={`admin-panel admin-radar-panel backdrop-blur-md ${activeHudPanel === 'telemetry' ? 'is-dragging' : ''}`}
+          data-hud-card="telemetry"
+          style={getHudCardStyle('telemetry')}
+        >
+          <div className="admin-panel-heading">
+            <span>LIVE TELEMETRY</span>
+            <button className="admin-drag-handle" type="button" onPointerDown={(event) => startHudDrag('telemetry', event)} aria-label="Drag telemetry panel" title="Drag telemetry panel">
+              <Grip size={14} />
+            </button>
+            <span className="admin-live-dot" />
+          </div>
           <div className="admin-radar" aria-label="System radar visualization">
             <div className="admin-radar-sweep" />
             <span className="admin-radar-point point-one" />
@@ -1137,8 +2112,38 @@ export function AdminWorkspace() {
           <div className="admin-signal-bars" aria-label="Signal strength">
             {Array.from({ length: 18 }, (_, index) => <i key={index} style={{ height: `${18 + ((index * 37) % 70)}%` }} />)}
           </div>
-          <div className="admin-task-widget">
-            <div className="admin-task-heading"><span>TASKS &amp; NOTES</span><strong>{tasks.filter((task) => task.status === 'pending').length} OPEN</strong></div>
+          <div
+            className={`admin-task-widget ${activeHudPanel === 'tasks' ? 'is-dragging' : ''}`}
+            data-hud-card="tasks"
+            style={getHudCardStyle('tasks')}
+          >
+            <div className="admin-task-heading">
+              <span>TASKS &amp; NOTES</span>
+              <button className="admin-drag-handle" type="button" onPointerDown={(event) => startHudDrag('tasks', event)} aria-label="Drag tasks panel" title="Drag tasks panel">
+                <Grip size={13} />
+              </button>
+              <strong>{tasks.filter((task) => task.status === 'pending').length} OPEN</strong>
+            </div>
+            <button
+              className="admin-alert-button"
+              type="button"
+              onClick={() => void enableAlerts()}
+              disabled={
+                notificationPermission === 'granted' ||
+                notificationPermission === 'denied' ||
+                notificationPermission === 'unsupported'
+              }
+              aria-label={notificationPermission === 'granted' ? 'Task alerts enabled' : 'Enable task alerts'}
+            >
+              <BellRing size={12} />
+              {notificationPermission === 'granted'
+                ? 'ALERTS ON'
+                : notificationPermission === 'denied'
+                  ? 'ALERTS BLOCKED'
+                  : notificationPermission === 'unsupported'
+                    ? 'ALERTS UNSUPPORTED'
+                    : 'ENABLE ALERTS'}
+            </button>
             {tasks.length === 0 ? (
               <p className="admin-task-empty">No saved tasks or notes.</p>
             ) : (
@@ -1146,7 +2151,10 @@ export function AdminWorkspace() {
                 {tasks.slice(0, 4).map((task) => (
                   <li key={task.id} className={task.status === 'done' ? 'is-done' : ''}>
                     <span className="admin-task-state">{task.status === 'done' ? <Check size={11} /> : <i />}</span>
-                    <span><small>{task.type.toUpperCase()}</small><strong>{task.title}</strong></span>
+                    <span>
+                      <small>{task.type.toUpperCase()}{task.due_at ? ` · ${formatPakistanReminderTime(task.due_at)}` : ''}</small>
+                      <strong>{task.title}</strong>
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -1156,10 +2164,74 @@ export function AdminWorkspace() {
         </aside>
       </section>
 
-      <div className={`admin-chat-drawer ${drawerOpen ? 'is-open' : ''}`}>
+      <aside
+        className={`admin-focus-timer ${activeHudPanel === 'timer' ? 'is-dragging' : ''}`}
+        data-hud-card="timer"
+        style={getHudCardStyle('timer')}
+        aria-label="Focus timer"
+      >
+        <div className="admin-focus-timer-heading">
+          <span><Timer size={12} /> FOCUS TIMER</span>
+          <button className="admin-drag-handle" type="button" onPointerDown={(event) => startHudDrag('timer', event)} aria-label="Drag focus timer" title="Drag focus timer">
+            <Grip size={12} />
+          </button>
+        </div>
+        <div className="admin-timer-ring" role="timer" aria-label={`${focusTimer.label}: ${formatTimerTime(focusTimer.remainingSeconds)} remaining`}>
+          <svg viewBox="0 0 100 100" aria-hidden="true">
+            <circle className="admin-timer-ring-track" cx="50" cy="50" r="42" />
+            <circle
+              className="admin-timer-ring-progress"
+              cx="50"
+              cy="50"
+              r="42"
+              style={{ strokeDashoffset: `${263.89 * (1 - focusTimer.remainingSeconds / Math.max(1, focusTimer.totalSeconds))}` }}
+            />
+          </svg>
+          <div className="admin-timer-readout">
+            <strong>{formatTimerTime(focusTimer.remainingSeconds)}</strong>
+            <span>{focusTimer.label}</span>
+          </div>
+        </div>
+        <div className="admin-timer-actions">
+          <button
+            type="button"
+            onClick={() => {
+              if (focusTimer.isRunning) {
+                applyTimerAction('pause')
+              } else {
+                setFocusTimer((current) => {
+                  const remainingSeconds = current.remainingSeconds || current.totalSeconds
+                  return {
+                    ...current,
+                    remainingSeconds,
+                    isRunning: true,
+                    endsAt: Date.now() + remainingSeconds * 1000,
+                  }
+                })
+              }
+            }}
+            aria-label={focusTimer.isRunning ? 'Pause focus timer' : 'Start or resume focus timer'}
+            title={focusTimer.isRunning ? 'Pause' : 'Start or resume'}
+          >
+            {focusTimer.isRunning ? <Pause size={13} /> : <Play size={13} />}
+          </button>
+          <button type="button" onClick={() => applyTimerAction('reset')} aria-label="Reset focus timer" title="Reset">
+            <RotateCcw size={13} />
+          </button>
+        </div>
+      </aside>
+
+      <div
+        className={`admin-chat-drawer ${drawerOpen ? 'is-open' : ''} ${activeHudPanel === 'chat' ? 'is-dragging' : ''}`}
+        data-hud-card="chat"
+        style={getHudCardStyle('chat')}
+      >
         <button className="admin-drawer-toggle" onClick={() => setDrawerOpen((open) => !open)} aria-expanded={drawerOpen}>
           <span><AudioLines size={16} /> PRIVATE CHANNEL <i className="admin-live-dot" /></span>
           {drawerOpen ? <ChevronDown size={17} /> : <ChevronUp size={17} />}
+        </button>
+        <button className="admin-drag-handle admin-chat-drag-handle" type="button" onPointerDown={(event) => startHudDrag('chat', event)} aria-label="Drag private channel" title="Drag private channel">
+          <Grip size={14} />
         </button>
         {drawerOpen && (
           <section className="admin-drawer-content" aria-label="Private chat with FIZA">
@@ -1182,12 +2254,24 @@ export function AdminWorkspace() {
               >
                 MEMORY <span>{memories.length}</span>
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={drawerTab === 'journal'}
+                className={drawerTab === 'journal' ? 'is-active' : ''}
+                onClick={() => setDrawerTab('journal')}
+              >
+                JOURNAL <span>{journalEntries.length}</span>
+              </button>
             </div>
             {drawerTab === 'chat' ? (
               <>
                 <div className="admin-messages" ref={messagesRef} aria-live="polite">
                   {isLoadingHistory && <p className="admin-muted">Syncing saved conversations...</p>}
-                  {!isLoadingHistory && messages.length === 0 && (
+                  {!isLoadingHistory && reminderGreeting && (
+                    <div className="admin-message assistant"><span>FIZA</span><p>{reminderGreeting}</p></div>
+                  )}
+                  {!isLoadingHistory && messages.length === 0 && !reminderGreeting && (
                     <p className="admin-empty-note">Secure channel ready. Your conversations are saved across devices.</p>
                   )}
                   {messages.map((message, index) => (
@@ -1206,20 +2290,31 @@ export function AdminWorkspace() {
                 <form className="admin-chat-form" onSubmit={submitMessage}>
                   <textarea
                     value={input}
-                    onChange={(event) => setInput(event.target.value)}
+                    onChange={(event) => updateChatInput(event.target.value)}
                     onKeyDown={handleInputKeyDown}
                     maxLength={4000}
                     rows={1}
                     placeholder={isListening ? 'Listening...' : 'Message FIZA...'}
                     aria-label="Message FIZA"
                   />
-                  <button className="admin-send-button" type="submit" disabled={isSending || !input.trim()} aria-label="Send message">
+                  <button className="admin-send-button" type="submit" disabled={!input.trim()} aria-label="Send message">
                     <Send size={16} />
                   </button>
                 </form>
               </>
-            ) : (
-              <div className="admin-memory-list" role="tabpanel">
+            ) : drawerTab === 'memory' ? (
+              <div
+                className={`admin-memory-list ${activeHudPanel === 'memory' ? 'is-dragging' : ''}`}
+                data-hud-card="memory"
+                style={getHudCardStyle('memory')}
+                role="tabpanel"
+              >
+                <div className="admin-memory-heading">
+                  <span>LONG-TERM MEMORY</span>
+                  <button className="admin-drag-handle" type="button" onPointerDown={(event) => startHudDrag('memory', event)} aria-label="Drag memory panel" title="Drag memory panel">
+                    <Grip size={14} />
+                  </button>
+                </div>
                 <p className="admin-memory-intro">FIZA saves stable context to personalize future conversations.</p>
                 {isLoadingHistory && <p className="admin-muted">Syncing saved memories...</p>}
                 {!isLoadingHistory && memories.length === 0 && (
@@ -1234,6 +2329,42 @@ export function AdminWorkspace() {
                       onClick={() => void deleteMemory(memory.id)}
                       aria-label={`Delete memory: ${memory.fact}`}
                       title="Delete memory"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </article>
+                ))}
+              </div>
+            ) : (
+              <div
+                className={`admin-memory-list admin-journal-list ${activeHudPanel === 'journal' ? 'is-dragging' : ''}`}
+                data-hud-card="journal"
+                style={getHudCardStyle('journal')}
+                role="tabpanel"
+              >
+                <div className="admin-memory-heading">
+                  <span><BookOpen size={12} /> PRIVATE JOURNAL</span>
+                  <button className="admin-drag-handle" type="button" onPointerDown={(event) => startHudDrag('journal', event)} aria-label="Drag journal panel" title="Drag journal panel">
+                    <Grip size={14} />
+                  </button>
+                </div>
+                {isLoadingHistory && <p className="admin-muted">Syncing journal...</p>}
+                {!isLoadingHistory && journalEntries.length === 0 && (
+                  <p className="admin-empty-note">Your private daily journal will appear here.</p>
+                )}
+                {journalEntries.map((entry) => (
+                  <article key={entry.id} className="admin-memory-item admin-journal-entry">
+                    <div>
+                      <span>{entry.entry_date} · {entry.mood}</span>
+                      <p>{entry.summary}</p>
+                      {entry.highlights && <small>{entry.highlights}</small>}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deletingJournalId === entry.id}
+                      onClick={() => void deleteJournalEntry(entry.id)}
+                      aria-label={`Delete journal entry from ${entry.entry_date}`}
+                      title="Delete journal entry"
                     >
                       <Trash2 size={14} />
                     </button>

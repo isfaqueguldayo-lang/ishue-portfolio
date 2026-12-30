@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai'
 import { experience, links, projects, skillGroups } from '@/lib/site-config'
+import { checkRateLimit } from '@/lib/rate-limit'
 
 const portfolioSkills = skillGroups
   .map((group) => `${group.label}: ${group.items.join(', ')}`)
@@ -103,6 +104,14 @@ function parseMessages(body: unknown): ChatMessage[] | null {
 }
 
 export async function POST(request: Request) {
+  const rateLimit = checkRateLimit(request, 'public-chat', 20, 60_000)
+  if (!rateLimit.allowed) {
+    return Response.json(
+      { error: 'Too many chat requests. Please wait before trying again.' },
+      { status: 429, headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) } },
+    )
+  }
+
   const apiKey = process.env.GEMINI_API_KEY
   if (!apiKey) {
     return Response.json(
@@ -123,54 +132,79 @@ export async function POST(request: Request) {
   }))
 
   try {
-    let stream: Awaited<ReturnType<typeof ai.models.generateContentStream>> | null = null
     let lastError: unknown = null
     for (const model of MODELS) {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS)
+      const attemptController = new AbortController()
+      let timedOut = false
+      const abortFromRequest = () => attemptController.abort(request.signal.reason)
+      if (request.signal.aborted) abortFromRequest()
+      else request.signal.addEventListener('abort', abortFromRequest, { once: true })
+      const timer = setTimeout(() => {
+        timedOut = true
+        attemptController.abort(new Error('Gemini request timed out.'))
+      }, ATTEMPT_TIMEOUT_MS)
+      const cleanup = () => {
+        clearTimeout(timer)
+        request.signal.removeEventListener('abort', abortFromRequest)
+      }
+
       try {
-        stream = await ai.models.generateContentStream({
+        const stream = await ai.models.generateContentStream({
           model,
           contents,
           config: {
             systemInstruction: SYSTEM_INSTRUCTION,
-            abortSignal: controller.signal,
+            abortSignal: attemptController.signal,
           },
         })
-        break
+
+        const encoder = new TextEncoder()
+        let consumerCancelled = false
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            void (async () => {
+              try {
+                for await (const chunk of stream) {
+                  if (attemptController.signal.aborted) {
+                    throw attemptController.signal.reason ?? new Error('Gemini request was cancelled.')
+                  }
+                  if (chunk.text) controller.enqueue(encoder.encode(chunk.text))
+                }
+              } catch (error) {
+                if (!request.signal.aborted && !consumerCancelled) {
+                  console.error(`Gemini model ${model} stream failed:`, error)
+                  const message = timedOut
+                    ? '\n\nSorry, that reply took too long. Please try again.'
+                    : '\n\nSorry, something went wrong while answering.'
+                  controller.enqueue(encoder.encode(message))
+                }
+              } finally {
+                cleanup()
+                if (!request.signal.aborted && !consumerCancelled) controller.close()
+              }
+            })()
+          },
+          cancel(reason) {
+            consumerCancelled = true
+            attemptController.abort(reason)
+            cleanup()
+          },
+        })
+
+        return new Response(body, {
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        })
       } catch (error) {
+        cleanup()
         lastError = error
         console.error(`Gemini model ${model} failed:`, error)
-      } finally {
-        clearTimeout(timer)
+        if (request.signal.aborted) return new Response(null, { status: 499 })
       }
     }
-    if (!stream) throw lastError
-
-    const encoder = new TextEncoder()
-    const body = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        try {
-          for await (const chunk of stream) {
-            if (chunk.text) controller.enqueue(encoder.encode(chunk.text))
-          }
-        } catch (error) {
-          console.error('Gemini stream error:', error)
-          controller.enqueue(
-            encoder.encode('\n\nSorry, something went wrong while answering.'),
-          )
-        } finally {
-          controller.close()
-        }
-      },
-    })
-
-    return new Response(body, {
-      headers: {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'Cache-Control': 'no-store',
-      },
-    })
+    throw lastError
   } catch (error) {
     console.error('Gemini request error:', error)
     return Response.json(

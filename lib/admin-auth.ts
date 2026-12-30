@@ -4,7 +4,11 @@ export const ADMIN_SESSION_COOKIE = 'fiza_admin_session'
 const SESSION_DURATION_SECONDS = 60 * 60 * 12
 
 function getSessionSecret() {
-  return process.env.FIZA_ADMIN_SESSION_SECRET || process.env.DATABASE_URL || process.env.FIZA_ADMIN_PIN || 'fiza3492'
+  const secret = process.env.FIZA_ADMIN_SESSION_SECRET
+  if (!secret || secret.length < 32) {
+    throw new Error('FIZA_ADMIN_SESSION_SECRET must be configured with at least 32 characters.')
+  }
+  return secret
 }
 
 function sign(payload: string) {
@@ -12,7 +16,8 @@ function sign(payload: string) {
 }
 
 export function verifyAdminPin(pin: string) {
-  const expected = process.env.FIZA_ADMIN_PIN || 'fiza3492'
+  const expected = process.env.FIZA_ADMIN_PIN
+  if (!expected?.trim()) throw new Error('FIZA_ADMIN_PIN is not configured.')
   const suppliedDigest = createHmac('sha256', 'fiza-admin-pin').update(pin).digest()
   const expectedDigest = createHmac('sha256', 'fiza-admin-pin').update(expected).digest()
   return timingSafeEqual(suppliedDigest, expectedDigest)
