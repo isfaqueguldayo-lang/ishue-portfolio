@@ -1656,7 +1656,7 @@ export function AdminWorkspace() {
     sentenceQueueRef.current = []
     sentenceBufferRef.current = ''
     audioQueueDoneRef.current = false
-    audioPlaybackDisabledRef.current = false
+    audioPlaybackDisabledRef.current = !recording
     isSendingRef.current = true
     setVoiceError('')
     setInput('')
@@ -1765,7 +1765,7 @@ export function AdminWorkspace() {
             }
             return [...current, { id: assistantPlaceholderId, role: 'assistant', content: event.text }]
           })
-          queueAssistantText(event.text)
+          if (recording) queueAssistantText(event.text)
         } else if (event.type === 'workspace') {
           refreshWorkspace()
         } else if (event.type === 'mood') {
@@ -1781,14 +1781,18 @@ export function AdminWorkspace() {
               ? current.map((message) => message.id === assistantPlaceholderId ? event.message : message)
               : [...current, event.message]
           })
-          audioQueueDoneRef.current = true
-          queueAssistantText('', true)
+          if (recording) {
+            audioQueueDoneRef.current = true
+            queueAssistantText('', true)
+          }
           refreshWorkspace()
         } else {
           receivedDone = true
           setVoiceError(event.error)
-          audioQueueDoneRef.current = true
-          queueAssistantText('', true)
+          if (recording) {
+            audioQueueDoneRef.current = true
+            queueAssistantText('', true)
+          }
         }
       }
 
@@ -1811,8 +1815,10 @@ export function AdminWorkspace() {
       if (chatRequestIdRef.current === requestId) {
         if (!(error instanceof DOMException && error.name === 'AbortError')) {
           setVoiceError(error instanceof Error ? error.message : 'FIZA could not respond right now.')
-          audioQueueDoneRef.current = true
-          queueAssistantText('', true)
+          if (recording) {
+            audioQueueDoneRef.current = true
+            queueAssistantText('', true)
+          }
         }
       }
     } finally {
