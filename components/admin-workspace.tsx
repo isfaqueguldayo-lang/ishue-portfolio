@@ -1369,6 +1369,8 @@ export function AdminWorkspace() {
       if (voiceAttemptRef.current !== attempt) return
 
       const audio = new Audio()
+      audio.playbackRate = 1.0
+      audio.preservesPitch = true
       activeAudioRef.current = audio
       const audioContext = prepareAudioOutput()
       if (audioContext) {
@@ -1472,18 +1474,36 @@ export function AdminWorkspace() {
 
   function queueAssistantText(text: string, flush = false) {
     sentenceBufferRef.current += text
-    const boundary = /[.!?؟۔](?:["'”’)\]]*)(?:\s+|$)/gu
-    let consumed = 0
-    for (const match of sentenceBufferRef.current.matchAll(boundary)) {
-      const end = (match.index ?? 0) + match[0].length
-      const sentence = sentenceBufferRef.current.slice(consumed, end).trim()
-      if (sentence) sentenceQueueRef.current.push(sentence)
-      consumed = end
-    }
-    if (consumed > 0) sentenceBufferRef.current = sentenceBufferRef.current.slice(consumed)
-    if (flush && sentenceBufferRef.current.trim()) {
-      sentenceQueueRef.current.push(sentenceBufferRef.current.trim())
+    const bufferedText = sentenceBufferRef.current
+    if (!flush && bufferedText.trim().length < 180) return
+    if (flush && bufferedText.trim().length <= 180) {
+      if (bufferedText.trim()) sentenceQueueRef.current.push(bufferedText.trim())
       sentenceBufferRef.current = ''
+    } else {
+      const boundary = /[.!?؟۔](?:["'”’)\]]*)(?:\s+|$)/gu
+      let groupStart = 0
+      let sentenceStart = 0
+      let groupLength = 0
+      for (const match of sentenceBufferRef.current.matchAll(boundary)) {
+        const end = (match.index ?? 0) + match[0].length
+        const sentence = sentenceBufferRef.current.slice(sentenceStart, end).trim()
+        sentenceStart = end
+        if (!sentence) continue
+        groupLength += sentence.length + (groupLength > 0 ? 1 : 0)
+        if (groupLength >= 40) {
+          const chunk = sentenceBufferRef.current.slice(groupStart, end).trim()
+          if (chunk) sentenceQueueRef.current.push(chunk)
+          groupStart = end
+          groupLength = 0
+        }
+      }
+      if (flush) {
+        const remainder = sentenceBufferRef.current.slice(groupStart).trim()
+        if (remainder) sentenceQueueRef.current.push(remainder)
+        sentenceBufferRef.current = ''
+      } else {
+        sentenceBufferRef.current = sentenceBufferRef.current.slice(groupStart)
+      }
     }
     if (sentenceQueueRef.current.length > 0) {
       voiceOutputActiveRef.current = true
